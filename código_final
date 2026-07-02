@@ -1,0 +1,241 @@
+#include <Arduino.h>
+#include <Wire.h>
+#include <Adafruit_MPU6050.h>
+#include <Adafruit_Sensor.h>
+#include <arduinoFFT.h>
+#include "driver/pcnt.h"
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <WiFiClientSecure.h>
+
+/* ---------------------------------------------------
+ * DEFINIÇÕES DE HARDWARE E ALERTA (EQUIPE 3 - 55%)
+ * --------------------------------------------------- */
+#define PIN_CANAL_A 32 
+#define PIN_CANAL_B 33 
+#define RESOLUCAO_DISCO 32.0          
+#define CONTADOR_HW_PCNT PCNT_UNIT_0
+
+const float FREQ_MAXIMA_HZ = 62.2; 
+const float LIMITE_DISPARO_HZ = FREQ_MAXIMA_HZ * 0.55; 
+bool alertaTelegramAtivo = false;
+
+const char* ssid = "iPhone Arthur";
+const char* password = "150904arthur";
+const String BOTtoken = "8501861317:AAE-fFerJzbf7aQ-gjSDzKksURH5s8G1mVg";
+const String CHATid   = "6873988605";
+
+/* ---------------------------------------------------
+ * DEFINIÇÕES DE ANÁLISE ESPECTRAL (FFT)
+ * --------------------------------------------------- */
+const uint16_t QTD_BINS = 256; 
+const double FREQ_AMOSTRAGEM = 200.0;
+const double INTERVALO_AMOSTRAGEM_US = (1000000.0 / FREQ_AMOSTRAGEM);
+
+Adafruit_MPU6050 sensorInercial;
+double sinalDominioTempo[QTD_BINS];
+double sinalImaginario[QTD_BINS];
+ArduinoFFT<double> motorFFT = ArduinoFFT<double>(sinalDominioTempo, sinalImaginario, QTD_BINS, FREQ_AMOSTRAGEM);
+
+unsigned long marcoTemporal = 0;
+unsigned long tempoUltimoGrafico = 0;
+double posicaoAngularEixo = 0.0;
+
+void configurarLeituraFisica() {
+    pcnt_config_t configContador = {
+        .pulse_gpio_num = PIN_CANAL_A,
+        .ctrl_gpio_num = PIN_CANAL_B,  
+        .lctrl_mode = PCNT_MODE_REVERSE, 
+        .hctrl_mode = PCNT_MODE_KEEP,    
+        .pos_mode = PCNT_COUNT_INC, 
+        .neg_mode = PCNT_COUNT_DIS, 
+        .counter_h_lim = 30000,
+        .counter_l_lim = -30000,
+        .unit = CONTADOR_HW_PCNT,
+        .channel = PCNT_CHANNEL_0,
+    };
+    pcnt_unit_config(&configContador);
+    pcnt_set_filter_value(CONTADOR_HW_PCNT, 1000);
+    pcnt_filter_enable(CONTADOR_HW_PCNT);
+    pcnt_counter_clear(CONTADOR_HW_PCNT);
+    pcnt_counter_resume(CONTADOR_HW_PCNT);
+}
+
+void enviarAlertaTelegram(double freq, double velMms) {
+    if (WiFi.status() == WL_CONNECTED) {
+        WiFiClientSecure client;
+        client.setInsecure(); // Ignora verificação SSL nativa
+
+        HTTPClient http;
+        String msg = "⚠️%20ALERTA%20EQUIPE%203:%20Frequência%20de%20Vibração%20atingiu%2055%25!%20⚠️%0A";
+        msg += "Frequência%20Atual:%20" + String(freq, 2) + "%20Hz%0A";
+        msg += "Velocidade%20de%20Vibração:%20" + String(velMms, 2) + "%20mm/s";
+        
+        String url = "https://api.telegram.org/bot" + BOTtoken + "/sendMessage?chat_id=" + CHATid + "&text=" + msg;
+        
+        http.begin(client, url);
+        int httpCode = http.GET();
+        http.end();
+    }
+}
+
+void setup() {
+    Serial.begin(115200);
+    
+    // --- 1. CONEXÃO WI-FI ---
+    delay(1000); 
+    WiFi.mode(WIFI_STA); 
+    WiFi.begin(ssid, password);
+    
+    int tentativas = 0;
+    while (WiFi.status() != WL_CONNECTED && tentativas < 40) {
+        delay(500);
+        tentativas++;
+    }
+    
+    // --- 2. INICIALIZAÇÃO DE HARDWARE ---
+    Wire.begin();
+    Wire.setClock(400000); 
+
+    if (!sensorInercial.begin()) {
+        while (true) delay(500); // Trava se não achar o MPU6050
+    }
+    sensorInercial.setAccelerometerRange(MPU6050_RANGE_4_G);
+    sensorInercial.setFilterBandwidth(MPU6050_BAND_94_HZ); 
+
+    configurarLeituraFisica();
+    marcoTemporal = millis();
+}
+
+void loop() {
+    // 1. Processamento Cinemático (Encoder e Fase Angular)
+    unsigned long instanteAtual = millis();
+    float variacaoTempoS = (instanteAtual - marcoTemporal) * 0.001;
+    if(variacaoTempoS <= 0) variacaoTempoS = 0.001; 
+    
+    int16_t leituraPulsos = 0;
+    pcnt_get_counter_value(CONTADOR_HW_PCNT, &leituraPulsos);
+    pcnt_counter_clear(CONTADOR_HW_PCNT); 
+
+    float frequenciaHertz = fabs(leituraPulsos / RESOLUCAO_DISCO) / variacaoTempoS;
+    float velocidadeRPM = frequenciaHertz * 60.0;
+    marcoTemporal = instanteAtual;
+
+    float deltaGrausEixo = (leituraPulsos / RESOLUCAO_DISCO) * 360.0;
+    posicaoAngularEixo = fmod((posicaoAngularEixo + deltaGrausEixo), 360.0);
+    if (posicaoAngularEixo < 0) posicaoAngularEixo += 360.0;
+
+    // 2. Aquisição Sincronizada (Sinal Bruto no Eixo Z)
+    double somaMedia = 0;
+    sensors_event_t acel, giro, temp;
+    
+    unsigned long cronometro = micros();
+    for (uint16_t k = 0; k < QTD_BINS; k++) {
+        sensorInercial.getEvent(&acel, &giro, &temp);
+        sinalDominioTempo[k] = acel.acceleration.z;
+        somaMedia += sinalDominioTempo[k];
+        
+        while ((micros() - cronometro) < INTERVALO_AMOSTRAGEM_US) yield();
+        cronometro += INTERVALO_AMOSTRAGEM_US;
+    }
+
+    double mediaAceleracao = somaMedia / QTD_BINS;
+    for (uint16_t k = 0; k < QTD_BINS; k++) {
+        sinalDominioTempo[k] -= mediaAceleracao;
+        sinalImaginario[k] = 0.0; 
+    }
+
+    // --- CÁLCULO DE FASEAMENTO ANGULAR ---
+    double maiorAceleracaoTempo = 0;
+    int indiceDoPicoTempo = 0;
+    
+    for (uint16_t i = 0; i < QTD_BINS; i++) {
+        if (abs(sinalDominioTempo[i]) > maiorAceleracaoTempo) {
+            maiorAceleracaoTempo = abs(sinalDominioTempo[i]);
+            indiceDoPicoTempo = i;
+        }
+    }
+
+    double tempoAteO_PicoS = indiceDoPicoTempo * (INTERVALO_AMOSTRAGEM_US / 1000000.0);
+    double grausDeslocadosAteO_Pico = (velocidadeRPM / 60.0) * 360.0 * tempoAteO_PicoS;
+    double anguloPicoAbsoluto = fmod((posicaoAngularEixo + grausDeslocadosAteO_Pico), 360.0);
+    
+    if (anguloPicoAbsoluto > 180.0) {
+        anguloPicoAbsoluto = 360.0 - anguloPicoAbsoluto;
+    }
+
+    // Executa FFT
+    motorFFT.windowing(FFTWindow::Hamming, FFTDirection::Forward);
+    motorFFT.compute(FFTDirection::Forward);
+    motorFFT.complexToMagnitude();
+
+    // 3. Busca de Pico na FFT
+    double amplitudeMaxRaw = 0;
+    double frequenciaMax = 0;
+    
+    for (int k = 3; k < (QTD_BINS / 2); k++) {
+        if (sinalDominioTempo[k] > amplitudeMaxRaw) {
+            amplitudeMaxRaw = sinalDominioTempo[k];
+            frequenciaMax = k * (FREQ_AMOSTRAGEM / QTD_BINS);
+        }
+    }
+
+    double amplitudeMax = amplitudeMaxRaw / (QTD_BINS / 2.0);
+
+    // CORREÇÃO AQUI: Zera APENAS se o motor estiver completamente parado para evitar ruído.
+    // Durante a operação normal (mesmo segura), ele mostra os dados reais.
+    if (velocidadeRPM < 5.0) {
+        frequenciaMax = 0.0;
+        amplitudeMax = 0.0; 
+        anguloPicoAbsoluto = 0.0;
+    }
+
+    // 4. Velocidade de Vibração Convertida para mm/s
+    double velocidadeVibracaoMms = 0.0;
+    if (frequenciaMax > 0.5) { 
+        double ampRMS = amplitudeMax * 0.7071;
+        velocidadeVibracaoMms = (ampRMS / (2.0 * PI * frequenciaMax)) * 1000.0;
+    }
+
+    // 5. Lógica de Disparo de Alerta (55% para Equipe 3)
+    bool condicaoCritica = (frequenciaMax >= LIMITE_DISPARO_HZ);
+
+    if (condicaoCritica) {
+        if (!alertaTelegramAtivo) {
+            enviarAlertaTelegram(frequenciaMax, velocidadeVibracaoMms);
+            alertaTelegramAtivo = true;
+        }
+    } else if (frequenciaMax < (LIMITE_DISPARO_HZ - 2.0)) { 
+        alertaTelegramAtivo = false; 
+    }
+
+    // 6. EMISSÃO FORMATADA PARA O ARDUINO SERIAL PLOTTER & MONITOR (A cada 2s)
+    if (millis() - tempoUltimoGrafico >= 2000) {
+        tempoUltimoGrafico = millis();
+
+        // Envia as variáveis para o Plotter desenhar (Dividindo RPM por 20 para caber no gráfico)
+        Serial.print("RPM_Grafico:"); Serial.print(velocidadeRPM / 20.0, 1); Serial.print(" ");
+        Serial.print("Freq_Vib_Hz:"); Serial.print(frequenciaMax, 2); Serial.print(" ");
+        Serial.print("Amp_m_s2:"); Serial.print(amplitudeMax, 4); Serial.print(" ");
+        Serial.print("Fase_Ang:"); Serial.print(anguloPicoAbsoluto, 1); Serial.print(" ");
+        
+        // Curva FFT
+        Serial.print("FFT_Espectro:");
+        for (int i = 3; i < QTD_BINS / 2; i++) {
+            double magNormalizada = sinalDominioTempo[i] / (QTD_BINS / 2.0);
+            Serial.print(magNormalizada, 4);
+            if (i < (QTD_BINS / 2) - 1) Serial.print(",");
+        }
+        Serial.println(); // Ponto de plotagem
+
+        // Relatório de texto para ler no Monitor Serial normal
+        Serial.println("\n--- [MONITORAMENTO] ---");
+        Serial.print("RPM Real: "); Serial.print(velocidadeRPM, 1); Serial.println(" RPM");
+        Serial.print("Alerta de Segurança (55%): "); Serial.println(condicaoCritica ? "🚨 CRÍTICO" : "✅ DENTRO DO LIMITE");
+        Serial.print("Frequência Predominante: "); Serial.print(frequenciaMax, 2); Serial.println(" Hz");
+        Serial.print("Velocidade de Vibração: "); Serial.print(velocidadeVibracaoMms, 2); Serial.println(" mm/s");
+        Serial.println("-----------------------\n");
+    }
+
+    delay(100); 
+}  
